@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name            Zolf Mods Tab Notes
-// @description     Notes for tabs and folders: context menu entry, indicator and a rich-text note window.
+// @description     Notes for tabs and folders: context menu entry, indicator and a note window.
 // @include         main
 // ==/UserScript==
 
@@ -13,18 +13,267 @@
   const ROOT = "mod.zolfmods.tab-notes.";
   const LOG = "[ZolfModsTabNotes]";
 
-  // ---------------------------------------------------------------------
-  // Where notes live
-  //  - tabs:    in the tab's session data (SessionStore custom value, so a note comes
-  //             back with "Restore closed tab") AND in the notes file;
-  //  - folders: in the notes file only.
-  // The notes file is <profile>/zolfmods-tab-notes.json, keyed by the tab id
-  // ("folder:<id>" for folders) - it is what survives restarts for pinned tabs,
-  // Essentials and folders, which Zen rebuilds on its own.
+  // =====================================================================================
+  // The text of a note (pure functions, no browser APIs - tested outside the browser).
   //
-  // A note is a tiny subset of HTML (b, i, u, s, br). It is never inserted with
-  // innerHTML: it is parsed, whitelisted and rebuilt node by node.
-  // ---------------------------------------------------------------------
+  // A note is stored as a tiny subset of HTML: <b> <i> <u> <s> <br> and text with &amp; &lt; &gt;.
+  // While it is edited it is plain text with markers:
+  //     **bold**   *italic*   ++underline++   ~~strikethrough~~   (a backslash escapes a marker)
+  // =====================================================================================
+  //@@PURE-START
+  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const unesc = (s) =>
+    s
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&nbsp;/g, "\u00a0")
+      .replace(/&amp;/g, "&");
+  const hasText = (html) => html.replace(/<[^>]*>/g, "").trim().length > 0;
+
+  // html -> runs: [{ t: "text", b, i, u, s } | { br: true }]
+  function parseHtml(html) {
+    const runs = [];
+    const depth = { b: 0, i: 0, u: 0, s: 0 };
+    const re = /<(\/?)(b|i|u|s|br)\s*\/?>|<|[^<]+/gi;
+    let m;
+    while ((m = re.exec(html))) {
+      if (m[2]) {
+        const tag = m[2].toLowerCase();
+        if (tag === "br") runs.push({ br: true });
+        else depth[tag] = Math.max(0, depth[tag] + (m[1] ? -1 : 1));
+      } else {
+        runs.push({ t: unesc(m[0]), b: depth.b > 0, i: depth.i > 0, u: depth.u > 0, s: depth.s > 0 });
+      }
+    }
+    return runs;
+  }
+
+  function runsToHtml(runs) {
+    let out = "";
+    for (const r of runs) {
+      if (r.br) {
+        out += "<br>";
+        continue;
+      }
+      if (!r.t) continue;
+      let s = esc(r.t);
+      if (r.s) s = "<s>" + s + "</s>";
+      if (r.u) s = "<u>" + s + "</u>";
+      if (r.i) s = "<i>" + s + "</i>";
+      if (r.b) s = "<b>" + s + "</b>";
+      out += s;
+    }
+    return out.replace(/(<br>)+$/, "");
+  }
+
+  const MARKS = [
+    ["**", "b"],
+    ["++", "u"],
+    ["~~", "s"],
+    ["*", "i"],
+  ];
+  const isSpace = (c) => c === undefined || /\s/.test(c);
+  // a marker may open when something that is not a space follows it, and close when something that
+  // is not a space precedes it ("2 * 3 * 4" and "C++ and C++" are just text)
+  const canOpen = (next) => !isSpace(next);
+  const canClose = (prev) => !isSpace(prev);
+
+  function markupToRuns(text) {
+    text = text.replace(/\r\n?/g, "\n");
+    const toks = [];
+    let buf = "";
+    const flush = () => {
+      if (buf) {
+        toks.push({ lit: buf });
+        buf = "";
+      }
+    };
+    for (let i = 0; i < text.length; ) {
+      const c = text[i];
+      if (c === "\\" && i + 1 < text.length && "\\*+~".includes(text[i + 1])) {
+        buf += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (c === "\n") {
+        flush();
+        toks.push({ br: true });
+        i++;
+        continue;
+      }
+      const mk = MARKS.find(([m]) => text.startsWith(m, i));
+      if (mk) {
+        flush();
+        toks.push({ mark: mk[0], key: mk[1], prev: text[i - 1], next: text[i + mk[0].length] });
+        i += mk[0].length;
+        continue;
+      }
+      buf += c;
+      i++;
+    }
+    flush();
+
+    // pair the markers; a marker without a partner is just text
+    const open = {};
+    const partner = new Set();
+    toks.forEach((t, idx) => {
+      if (!t.mark) return;
+      const o = open[t.key];
+      if (o !== undefined && canClose(t.prev)) {
+        partner.add(o);
+        partner.add(idx);
+        open[t.key] = undefined;
+      } else if (o === undefined && canOpen(t.next)) {
+        open[t.key] = idx;
+      }
+    });
+
+    const fmt = { b: false, i: false, u: false, s: false };
+    const runs = [];
+    const push = (s) => {
+      const last = runs[runs.length - 1];
+      if (last && !last.br && last.b === fmt.b && last.i === fmt.i && last.u === fmt.u && last.s === fmt.s) {
+        last.t += s;
+      } else {
+        runs.push({ t: s, b: fmt.b, i: fmt.i, u: fmt.u, s: fmt.s });
+      }
+    };
+    toks.forEach((t, idx) => {
+      if (t.lit !== undefined) push(t.lit);
+      else if (t.br) runs.push({ br: true });
+      else if (partner.has(idx)) fmt[t.key] = !fmt[t.key];
+      else push(t.mark);
+    });
+    return runs;
+  }
+
+  // ---- runs -> markup ----
+  const FLAGS = ["b", "i", "u", "s"];
+
+  // one cell per character; spaces stay outside the markers (every formatted stretch is trimmed)
+  function toCells(runs) {
+    const cells = [];
+    for (const r of runs) {
+      if (r.br) {
+        cells.push({ br: true });
+        continue;
+      }
+      for (const c of r.t || "") cells.push({ c, b: !!r.b, i: !!r.i, u: !!r.u, s: !!r.s });
+    }
+    for (const k of FLAGS) {
+      let start = -1;
+      for (let n = 0; n <= cells.length; n++) {
+        const on = n < cells.length && !cells[n].br && cells[n][k];
+        if (on && start < 0) start = n;
+        if (!on && start >= 0) {
+          let a = start;
+          let z = n - 1;
+          while (a <= z && /\s/.test(cells[a].c)) cells[a++][k] = false;
+          while (z >= a && /\s/.test(cells[z].c)) cells[z--][k] = false;
+          start = -1;
+        }
+      }
+    }
+    return cells;
+  }
+
+  function cellsToRuns(cells) {
+    const runs = [];
+    for (const cell of cells) {
+      if (cell.br) {
+        runs.push({ br: true });
+        continue;
+      }
+      const last = runs[runs.length - 1];
+      if (last && !last.br && last.b === cell.b && last.i === cell.i && last.u === cell.u && last.s === cell.s) {
+        last.t += cell.c;
+      } else {
+        runs.push({ t: cell.c, b: cell.b, i: cell.i, u: cell.u, s: cell.s });
+      }
+    }
+    return runs;
+  }
+
+  const canonicalRuns = (runs) => cellsToRuns(toCells(runs));
+
+  // The markers are written where the formatting changes: first what ends, then what starts.
+  // A marker character in the text gets a backslash where it could be mistaken for a marker
+  // (escapeAll: everywhere - the safe fallback).
+  function emitMarkup(cells, escapeAll) {
+    const MARKERS = [["b", "**"], ["i", "*"], ["u", "++"], ["s", "~~"]];
+    const cur = { b: false, i: false, u: false, s: false };
+    const none = { b: false, i: false, u: false, s: false };
+    let out = "";
+    for (let idx = 0; idx <= cells.length; idx++) {
+      const cell = cells[idx]; // undefined after the last one: close everything
+      const f = !cell || cell.br ? none : cell;
+      for (const [k, m] of MARKERS) {
+        if (cur[k] && !f[k]) {
+          out += m;
+          cur[k] = false;
+        }
+      }
+      for (const [k, m] of MARKERS) {
+        if (!cur[k] && f[k]) {
+          out += m;
+          cur[k] = true;
+        }
+      }
+      if (!cell) break;
+      if (cell.br) {
+        out += "\n";
+        continue;
+      }
+      const c = cell.c;
+      if (c === "\\") {
+        out += "\\\\";
+      } else if (c === "*" || c === "+" || c === "~") {
+        const prev = cells[idx - 1];
+        const next = cells[idx + 1];
+        const text = (x) => x && !x.br;
+        const edge = (x) => !text(x) || FLAGS.some((k) => x[k] !== cell[k]);
+        const risky =
+          escapeAll ||
+          edge(prev) ||
+          edge(next) ||
+          prev.c === c ||
+          next.c === c ||
+          (c === "*" && (!isSpace(prev.c) || !isSpace(next.c)));
+        out += risky ? "\\" + c : c;
+      } else {
+        out += c;
+      }
+    }
+    return out;
+  }
+
+  // The result is checked: it must read back as exactly the same text and formatting.
+  function runsToMarkup(runs) {
+    const cells = toCells(runs);
+    const want = JSON.stringify(cellsToRuns(cells));
+    let out = emitMarkup(cells, false);
+    if (JSON.stringify(canonicalRuns(markupToRuns(out))) !== want) out = emitMarkup(cells, true);
+    return out;
+  }
+
+  const htmlToMarkup = (html) => runsToMarkup(parseHtml(html));
+  const markupToHtml = (text) => runsToHtml(markupToRuns(text));
+  const plainText = (html) => parseHtml(html).map((r) => (r.br ? "\n" : r.t)).join("");
+  //@@PURE-END
+
+  // =====================================================================================
+  // Notes
+  //
+  // Where they live
+  //  - tabs:    in the tab's session data (SessionStore custom value, so a note comes back with
+  //             "Restore closed tab") AND in the notes file;
+  //  - folders: in the notes file only.
+  // The notes file is <profile>/zolfmods-tab-notes.json, keyed by the tab id ("folder:<id>" for
+  // folders): it is what survives restarts for pinned tabs, Essentials and folders, which Zen
+  // rebuilds on its own. Nothing is ever deleted from it automatically.
+  // =====================================================================================
   const TabNotes = (() => {
     const PREF_INDICATOR = ROOT + "indicator";
     const KEY = "ztn-note";
@@ -39,12 +288,11 @@
         ? SessionStore
         : ChromeUtils.importESModule("resource:///modules/sessionstore/SessionStore.sys.mjs").SessionStore;
 
-    const FORMAT_TAGS = { B: "b", STRONG: "b", I: "i", EM: "i", U: "u", S: "s", STRIKE: "s", DEL: "s" };
-    const FORMAT_BUTTONS = [
-      ["bold", "B", "Bold"],
-      ["italic", "I", "Italic"],
-      ["underline", "U", "Underline"],
-      ["strikeThrough", "S", "Strikethrough"],
+    const FORMATS = [
+      ["bold", "B", "Bold (Ctrl+B)", "**"],
+      ["italic", "I", "Italic (Ctrl+I)", "*"],
+      ["underline", "U", "Underline (Ctrl+U)", "++"],
+      ["strike", "S", "Strikethrough", "~~"],
     ];
 
     const windows = new Set(); // every visible note window
@@ -59,13 +307,20 @@
     let overIndicator = false;
     let lastPointerTarget = null;
     let sidebarHeld = false;
+    let pendingOpenUntil = 0; // a window is about to open (menu entry clicked): hold the sidebar already
     let weSetHover = false; // we added zen-has-hover ourselves and must take it back
     let settleAt = 0; // when to check that the sidebar really went back to Zen's hands
     let lastPeekHover = 0; // last time the pointer was on a peeking note or its indicator
     const menuItems = {};
 
+    // the notes file
     let store = {}; // key -> { t: stored value, u: updated }
+    let storeReady = false; // the file has been read
+    let storeDirty = false; // something changed before it was read
+    let writeBlocked = false; // the file could not be read: never overwrite it
+    let backedUp = false;
     let flushTimer = 0;
+    let writePending = false;
 
     const h = (tag, cls, text) => {
       const el = document.createElementNS(XHTML, tag);
@@ -75,125 +330,108 @@
     };
 
     // ---- subjects: a tab or a Zen folder ----
+    // Zen keeps the tabs of every space in the page, but gBrowser.tabs only lists the current space.
+    const allTabs = () => Array.from(document.querySelectorAll("tab"));
+    const allFolders = () => Array.from(document.querySelectorAll("zen-folder"));
     const isFolder = (s) => s.localName === "zen-folder";
     const keyOf = (s) => (isFolder(s) ? (s.id ? "folder:" + s.id : "") : s.id || "");
     const labelOf = (s) => (isFolder(s) ? s.label || s.getAttribute("label") : s.label) || "";
     const folderFrom = (node) => (node && node.closest ? node.closest("zen-folder") : null);
 
-    // ---- note format helpers ----
-    const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    const hasText = (html) => html.replace(/<[^>]*>/g, "").trim().length > 0;
     const rawToHtml = (raw) =>
       raw.startsWith(HTML_PREFIX) ? raw.slice(HTML_PREFIX.length) : esc(raw).replace(/\r?\n/g, "<br>");
 
-    function serialize(root) {
-      let out = "";
-      const walk = (node) => {
-        for (const n of node.childNodes) {
-          if (n.nodeType === Node.TEXT_NODE) {
-            out += esc(n.nodeValue);
-          } else if (n.nodeType === Node.ELEMENT_NODE) {
-            const tag = n.localName.toUpperCase();
-            if (tag === "BR") {
-              out += "<br>";
-            } else if (FORMAT_TAGS[tag]) {
-              const t = FORMAT_TAGS[tag];
-              out += "<" + t + ">";
-              walk(n);
-              out += "</" + t + ">";
-            } else if (tag === "DIV" || tag === "P") {
-              if (out && !out.endsWith("<br>")) out += "<br>";
-              walk(n);
-            } else {
-              walk(n);
-            }
+    function renderRuns(target, runs) {
+      for (const r of runs) {
+        if (r.br) {
+          target.appendChild(document.createElementNS(XHTML, "br"));
+          continue;
+        }
+        let node = document.createTextNode(r.t);
+        for (const [flag, tag] of [["s", "s"], ["u", "u"], ["i", "i"], ["b", "b"]]) {
+          if (r[flag]) {
+            const el = document.createElementNS(XHTML, tag);
+            el.appendChild(node);
+            node = el;
           }
         }
-      };
-      walk(root);
-      return out.replace(/(<br>)+$/, "");
+        target.appendChild(node);
+      }
     }
 
-    function renderInto(target, html) {
-      target.replaceChildren();
-      const parsed = new DOMParser().parseFromString("<body>" + html + "</body>", "text/html");
-      const build = (src, dst) => {
-        for (const n of src.childNodes) {
-          if (n.nodeType === Node.TEXT_NODE) {
-            dst.appendChild(document.createTextNode(n.nodeValue));
-          } else if (n.nodeType === Node.ELEMENT_NODE) {
-            const tag = n.localName;
-            if (tag === "br") {
-              dst.appendChild(document.createElementNS(XHTML, "br"));
-            } else if (tag === "b" || tag === "i" || tag === "u" || tag === "s") {
-              const e = document.createElementNS(XHTML, tag);
-              dst.appendChild(e);
-              build(n, e);
-            } else {
-              build(n, dst);
-            }
-          }
-        }
-      };
-      build(parsed.body, target);
-    }
-
-    // ---- storage ----
+    // ---- the notes file ----
     async function loadStore() {
+      let loaded = null;
       let migrated = false;
       try {
         const data = await IOUtils.readJSON(STORE_FILE);
-        if (data && typeof data.notes === "object" && data.notes) store = data.notes;
+        if (data && typeof data.notes === "object" && data.notes) {
+          loaded = data.notes;
+        } else {
+          writeBlocked = true;
+          console.error(LOG, "the notes file has an unexpected format - it will not be overwritten");
+        }
       } catch (e) {
-        // no file yet: import the notes of the old RandomZenTweaks mod, if there are any
-        try {
-          const legacy = await IOUtils.readJSON(LEGACY_STORE_FILE);
-          if (legacy && typeof legacy.notes === "object" && legacy.notes) {
-            store = legacy.notes;
-            migrated = true;
-          }
-        } catch (e2) {}
+        if (e && e.name === "NotFoundError") {
+          // no file yet: import the notes of the old RandomZenTweaks mod, if there are any
+          try {
+            const legacy = await IOUtils.readJSON(LEGACY_STORE_FILE);
+            if (legacy && typeof legacy.notes === "object" && legacy.notes) {
+              loaded = legacy.notes;
+              migrated = true;
+            }
+          } catch (e2) {}
+        } else {
+          writeBlocked = true;
+          console.error(LOG, "could not read the notes file - saving to it is switched off", e);
+        }
       }
-      if (migrated) flushStore();
+
+      const early = store; // whatever was noticed in the tabs while the file was being read
+      store = loaded || {};
+      for (const [k, v] of Object.entries(early)) if (!(k in store)) store[k] = v;
+      storeReady = true;
+      if (writeBlocked) toast("The notes file could not be read - see the Browser Console");
+      else if (migrated || storeDirty) flushStore();
       refreshAll();
     }
 
     function flushStore() {
+      if (!storeReady) {
+        storeDirty = true;
+        return;
+      }
+      if (writeBlocked) return;
+      writePending = true;
       clearTimeout(flushTimer);
-      flushTimer = setTimeout(async () => {
-        try {
-          await IOUtils.writeJSON(STORE_FILE, { version: 2, notes: store }, { tmpPath: STORE_FILE + ".tmp" });
-        } catch (e) {
-          console.error(LOG, "could not write notes file", e);
-        }
-      }, 400);
+      flushTimer = setTimeout(writeStore, 300);
     }
 
-    // keys of everything that exists right now
+    async function writeStore() {
+      clearTimeout(flushTimer);
+      writePending = false;
+      try {
+        if (!backedUp) {
+          backedUp = true; // once per session: keep the file as it was before the first write
+          try {
+            await IOUtils.copy(STORE_FILE, STORE_FILE + ".bak");
+          } catch (e) {}
+        }
+        await IOUtils.writeJSON(STORE_FILE, { version: 2, notes: store }, { tmpPath: STORE_FILE + ".tmp" });
+      } catch (e) {
+        console.error(LOG, "could not write the notes file", e);
+      }
+    }
+
+    // keys of everything that exists right now (in every space)
     function liveKeys() {
       const live = new Set();
-      for (const t of gBrowser.tabs) if (t.id) live.add(t.id);
-      for (const f of document.querySelectorAll("zen-folder")) if (f.id) live.add("folder:" + f.id);
+      for (const t of allTabs()) if (t.id) live.add(t.id);
+      for (const f of allFolders()) if (f.id) live.add("folder:" + f.id);
       return live;
     }
 
-    // notes of tabs / folders that have not been seen for two weeks (closed tabs keep their note in
-    // the session data that "Restore closed tab" brings back; the file does not need them)
-    function pruneStore() {
-      if (!gBrowser.tabs.length) return;
-      const live = liveKeys();
-      const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
-      let changed = false;
-      for (const [k, v] of Object.entries(store)) {
-        if (!live.has(k) && (v.s || v.u || 0) < cutoff) {
-          delete store[k];
-          changed = true;
-        }
-      }
-      if (changed) flushStore();
-    }
-
-    // right away, on request: everything the file keeps for tabs / folders that do not exist
+    // on request: everything the file keeps for tabs / folders that do not exist
     function cleanupLeftovers() {
       const live = liveKeys();
       let removed = 0;
@@ -205,20 +443,6 @@
       }
       if (removed) flushStore();
       return removed;
-    }
-
-    // a closed tab keeps its note in its session data; pinned tabs / Essentials stay (Zen keeps them)
-    function forgetClosedTab(tab) {
-      try {
-        if (Services.startup.shuttingDown || tab.pinned || tab.hasAttribute("zen-essential")) return;
-      } catch (e) {
-        return;
-      }
-      const k = keyOf(tab);
-      if (k && store[k]) {
-        delete store[k];
-        flushStore();
-      }
     }
 
     function getRaw(s) {
@@ -287,7 +511,7 @@
     }
 
     function alignAllFolderIndicators() {
-      for (const f of document.querySelectorAll("zen-folder[ztn-note]")) {
+      for (const f of allFolders()) {
         const ind = f._ztnIndicator;
         if (ind && ind.isConnected && ind.classList.contains("ztn-note-folder-icon")) alignFolderIndicator(ind);
       }
@@ -359,16 +583,12 @@
           if (!SS.getCustomTabValue(s, KEY)) SS.setCustomTabValue(s, KEY, raw);
         } catch (e) {}
       }
-      // ... and the file in sync with what the tab / folder really has ("s" = last time seen alive)
+      // ... and the file in sync with what the tab / folder really shows
       const k = keyOf(s);
       if (k) {
-        const now = Date.now();
         const entry = store[k];
         if (!entry || entry.t !== raw) {
-          store[k] = { t: raw, u: (entry && entry.u) || now, s: now };
-          flushStore();
-        } else if (!entry.s || now - entry.s > 12 * 3600 * 1000) {
-          entry.s = now;
+          store[k] = { t: raw, u: (entry && entry.u) || Date.now() };
           flushStore();
         }
       }
@@ -386,13 +606,9 @@
       s._ztnIndicator = ind;
     }
 
-    function refreshFolders() {
-      for (const f of document.querySelectorAll("zen-folder")) refresh(f);
-    }
-
     function refreshAll() {
-      for (const tab of gBrowser.tabs) refresh(tab);
-      refreshFolders();
+      for (const tab of allTabs()) refresh(tab);
+      for (const f of allFolders()) refresh(f);
     }
 
     // ---- keeping Zen's compact sidebar open while a (not yet detached) note window is used ----
@@ -400,6 +616,7 @@
     // the sidebar open, zen-has-hover is what the pointer normally sets.
     const toolbox = () => document.getElementById("navigator-toolbox");
     const compactMode = () => document.documentElement.getAttribute("zen-compact-mode") === "true";
+    const holdWanted = () => !!transient || Date.now() < pendingOpenUntil;
 
     function holdSidebar() {
       const tb = toolbox();
@@ -454,7 +671,7 @@
 
     function settleSidebar() {
       const tb = toolbox();
-      if (!tb || sidebarHeld || transient || !compactMode()) return;
+      if (!tb || sidebarHeld || holdWanted() || !compactMode()) return;
       if (tb.matches(":hover") || popupOpen() || window.gURLBar?.focused) return;
       for (const attr of ["zen-has-hover", "zen-has-implicit-hover", "has-popup-menu"]) {
         tb.removeAttribute(attr);
@@ -462,7 +679,7 @@
     }
 
     function updateHold() {
-      const need = !!transient && compactMode();
+      const need = holdWanted() && compactMode();
       if (need && !sidebarHeld) holdSidebar();
       else if (!need && sidebarHeld) releaseSidebar();
     }
@@ -503,27 +720,9 @@
       scrimTimer = setTimeout(releaseScrim, 350);
     }
 
-    // ---- the note windows (rich text, auto-saving) ----
-    function updateFormatButtons() {
-      const active = document.activeElement;
-      for (const w of windows) {
-        const focused = !!active && w.text.contains(active);
-        if (focused) {
-          const sel = window.getSelection();
-          if (sel.rangeCount && w.text.contains(sel.anchorNode)) w.lastRange = sel.getRangeAt(0).cloneRange();
-        }
-        for (const [cmd] of FORMAT_BUTTONS) {
-          let on = false;
-          if (focused) {
-            try {
-              on = document.queryCommandState(cmd);
-            } catch (e) {}
-          }
-          w.fmt[cmd].classList.toggle("active", on);
-        }
-      }
-    }
-
+    // ---- the note windows ----
+    // A window shows the note as formatted text; clicking it (or opening it with "Add Note...")
+    // turns it into a plain text field with the markers, saved automatically while you type.
     function scheduleSave(w) {
       clearTimeout(w.saveTimer);
       w.saveTimer = setTimeout(() => commit(w), 250);
@@ -531,10 +730,87 @@
 
     function commit(w) {
       clearTimeout(w.saveTimer);
-      const html = serialize(w.text);
+      if (!w.editing) return;
+      const html = markupToHtml(w.text.value);
+      w.html = html;
       if (html === w.lastSaved) return;
       w.lastSaved = html;
       saveNote(w.subject, html);
+    }
+
+    function renderView(w) {
+      w.view.replaceChildren();
+      renderRuns(w.view, parseHtml(w.html));
+      w.view.dataset.empty = hasText(w.html) ? "false" : "true";
+    }
+
+    function autosize(w) {
+      w.text.style.height = "auto";
+      w.text.style.height = w.text.scrollHeight + 2 + "px"; // the CSS max-height does the clamping
+    }
+
+    function showEditor(w, on) {
+      if (on === w.editing) return;
+      if (!on) commit(w); // reads the field while it still counts as "editing"
+      w.editing = on;
+      w.el.dataset.editing = on ? "true" : "false";
+      for (const b of Object.values(w.fmt)) b.disabled = !on;
+      if (on) {
+        w.text.value = htmlToMarkup(w.html);
+        autosize(w);
+      } else {
+        renderView(w);
+      }
+    }
+
+    function beginEdit(w) {
+      if (!windows.has(w)) return;
+      if (w.mode === "peek") setMode(w, "edit");
+      showEditor(w, true);
+      w.text.focus();
+      const end = w.text.value.length;
+      w.text.setSelectionRange(end, end);
+      w.text.scrollTop = w.text.scrollHeight;
+    }
+
+    // wrap (or unwrap) the selection in a marker; nothing selected: an empty pair, caret inside
+    function toggleMarker(ta, m) {
+      const v = ta.value;
+      let s = ta.selectionStart;
+      let e = ta.selectionEnd;
+      if (s === e) {
+        ta.setRangeText(m + m, s, e, "end");
+        ta.setSelectionRange(s + m.length, s + m.length);
+        return;
+      }
+      while (s < e && /\s/.test(v[s])) s++; // spaces stay outside the markers
+      while (e > s && /\s/.test(v[e - 1])) e--;
+      if (s === e) return;
+      const L = m.length;
+      let wrapped = s >= L && v.slice(s - L, s) === m && v.slice(e, e + L) === m;
+      if (m === "*") {
+        // italic is there when an ODD number of stars touches the selection on both sides
+        // (** is bold, *** is bold + italic)
+        let before = 0;
+        let after = 0;
+        while (v[s - 1 - before] === "*") before++;
+        while (v[e + after] === "*") after++;
+        wrapped = before % 2 === 1 && after % 2 === 1;
+      }
+      if (wrapped) {
+        ta.setRangeText("", e, e + L, "preserve");
+        ta.setRangeText("", s - L, s, "preserve");
+        ta.setSelectionRange(s - L, e - L);
+      } else {
+        ta.setRangeText(m + v.slice(s, e) + m, s, e, "preserve");
+        ta.setSelectionRange(s + L, e + L);
+      }
+    }
+
+    function onTyped(w) {
+      autosize(w);
+      clampVertical(w);
+      scheduleSave(w);
     }
 
     function bringToFront(w) {
@@ -578,31 +854,6 @@
       const r = w.el.getBoundingClientRect();
       const vh = window.innerHeight;
       if (r.bottom > vh - 8) w.el.style.top = Math.max(8, vh - 8 - r.height) + "px";
-    }
-
-    // put the focus back where the user was typing (end of the note when there is no better idea)
-    function restoreCaret(w) {
-      w.restoring = true;
-      setTimeout(() => (w.restoring = false), 80);
-      const r = w.lastRange;
-      if (r && r.startContainer.isConnected && w.text.contains(r.startContainer)) {
-        w.text.focus();
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(r);
-      } else {
-        focusEnd(w);
-      }
-    }
-
-    function focusEnd(w) {
-      w.text.focus();
-      const sel = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(w.text);
-      range.collapse(false);
-      sel.removeAllRanges();
-      sel.addRange(range);
     }
 
     // grabbing the title bar detaches the window: it stops following the sidebar logic,
@@ -651,24 +902,26 @@
     }
 
     function buildWindow(subject) {
-      const w = { subject, mode: null, lastSaved: "", saveTimer: 0, openedAt: 0, fmt: {} };
+      const w = { subject, mode: null, editing: false, html: "", lastSaved: "", saveTimer: 0, openedAt: 0, fmt: {} };
       w.el = h("div", "ztn-note-card");
+      w.el.dataset.editing = "false";
 
       const head = h("div", "ztn-note-head");
       w.title = h("span", "ztn-note-title");
 
       const bar = h("div", "ztn-note-fmt");
-      bar.addEventListener("mousedown", (e) => e.preventDefault()); // keep the selection
-      for (const [cmd, glyph, title] of FORMAT_BUTTONS) {
-        const b = h("button", "ztn-note-fmt-btn ztn-fmt-" + cmd, glyph);
+      bar.addEventListener("mousedown", (e) => e.preventDefault()); // keep the focus and the selection
+      for (const [id, glyph, title, marker] of FORMATS) {
+        const b = h("button", "ztn-note-fmt-btn ztn-fmt-" + id, glyph);
         b.setAttribute("title", title);
+        b.disabled = true;
         b.addEventListener("click", () => {
+          if (!w.editing) return;
           w.text.focus();
-          document.execCommand(cmd);
-          updateFormatButtons();
-          scheduleSave(w);
+          toggleMarker(w.text, marker);
+          onTyped(w);
         });
-        w.fmt[cmd] = b;
+        w.fmt[id] = b;
         bar.append(b);
       }
 
@@ -682,12 +935,15 @@
         startDrag(w, e);
       });
 
-      w.text = h("div", "ztn-note-text");
-      w.text.setAttribute("contenteditable", "true");
-      w.text.setAttribute("spellcheck", "false");
-      w.text.setAttribute("data-placeholder", "Write a note…");
+      w.view = h("div", "ztn-note-view");
+      w.view.setAttribute("data-placeholder", "Write a note…");
+      w.view.addEventListener("click", () => beginEdit(w));
 
-      w.el.append(head, w.text);
+      w.text = h("textarea", "ztn-note-text");
+      w.text.setAttribute("placeholder", "Write a note…");
+      w.text.setAttribute("spellcheck", "false");
+
+      w.el.append(head, w.view, w.text);
 
       w.el.addEventListener("mouseenter", () => {
         lastPeekHover = Date.now();
@@ -701,73 +957,56 @@
         bringToFront(w);
       });
 
-      w.text.addEventListener("input", () => {
-        if (w.text.textContent === "" && !w.text.querySelector("br:not(:only-child)")) {
-          w.text.replaceChildren(); // lets the placeholder show again
-        }
-        clampVertical(w);
-        scheduleSave(w);
-        updateFormatButtons();
-      });
+      w.text.addEventListener("input", () => onTyped(w));
       w.text.addEventListener("focus", () => {
-        try {
-          document.execCommand("styleWithCSS", false, false);
-        } catch (e) {}
         if (w.mode === "peek") setMode(w, "edit");
-        // a click that lands before the first character (or the browser's own default) starts at the
-        // top: editing should start at the END of the note
-        setTimeout(() => {
-          if (w.restoring) return;
-          const sel = window.getSelection();
-          if (!sel.rangeCount || !sel.isCollapsed || !w.text.contains(sel.anchorNode)) return;
-          const before = document.createRange();
-          before.selectNodeContents(w.text);
-          before.setEnd(sel.anchorNode, sel.anchorOffset);
-          if (before.toString().length === 0 && w.text.textContent.length > 0) focusEnd(w);
-        }, 0);
       });
       w.text.addEventListener("blur", (e) => {
-        if (w.mode !== "edit" || !w.el.hasAttribute("open")) return; // detached windows stay open
+        if (!w.editing || !w.el.hasAttribute("open")) return;
         if (e.relatedTarget && w.el.contains(e.relatedTarget)) return; // a button of this window
 
+        if (w.mode === "float") {
+          // detached windows stay open: back to the formatted text
+          if (document.hasFocus()) showEditor(w, false);
+          return;
+        }
+        if (w.mode !== "edit") return;
+
         const justOpened = Date.now() - w.openedAt < 500;
-        const afterCursorKey = Date.now() - lastNavKeyAt < 500;
-        if (debugOn()) console.debug(LOG, "note lost the focus", { to: e.relatedTarget, afterCursorKey, justOpened });
-        if (!e.relatedTarget || justOpened || afterCursorKey) {
-          // The focus went "nowhere" (a closing menu, another process, a key that something else
-          // grabbed...). That is not the user leaving the note - a click outside is caught by the
-          // scrim - so take the focus back, unless the whole window was deactivated.
-          if (justOpened || afterCursorKey || document.hasFocus()) {
+        if (!e.relatedTarget || justOpened) {
+          // The focus went "nowhere" (a closing menu, another process...). That is not the user
+          // leaving the note - a click outside is caught by the scrim - so take the focus back,
+          // unless the whole window was deactivated.
+          if (justOpened || document.hasFocus()) {
             setTimeout(() => {
-              if (w.mode === "edit" && w.el.hasAttribute("open")) restoreCaret(w);
+              if (windows.has(w) && w.mode === "edit" && w.el.hasAttribute("open")) w.text.focus();
             }, 0);
           }
           return;
         }
-        console.debug(LOG, "note window closed because the focus moved to another element", {
-          to: e.relatedTarget,
-        });
         closeWindow(w, true, "focus moved to another element");
       });
       w.text.addEventListener("keydown", (e) => {
-        // Editing keys are handled earlier, by onGlobalKeydown (window, capture phase).
+        // Only keys that mean something to the note itself are taken here; everything else is left to
+        // the text field.
         if (e.key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
           closeWindow(w, true, "Escape");
-        } else if (e.key === "Enter" && !e.isComposing) {
+        } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
           e.stopPropagation();
-          if (e.shiftKey) insertLineBreak(w);
-          else closeWindow(w, true, "Enter"); // Enter closes, Shift+Enter = new line
+          closeWindow(w, true, "Enter"); // Enter closes, Shift+Enter = new line
+        } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+          const marker = { b: "**", i: "*", u: "++" }[e.key.toLowerCase()];
+          if (marker) {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleMarker(w.text, marker);
+            onTyped(w);
+          }
         }
       });
-      w.text.addEventListener("paste", (e) => {
-        e.preventDefault(); // plain text only
-        w.pasteExpected = false;
-        insertPlain(w, e.clipboardData?.getData("text/plain") || "");
-      });
-      w.text.addEventListener("drop", (e) => e.preventDefault());
 
       return w;
     }
@@ -785,14 +1024,11 @@
       const floating = findFloating(subject);
       if (floating) {
         bringToFront(floating);
-        if (mode === "edit") restoreCaret(floating);
+        if (mode === "edit") beginEdit(floating);
         return;
       }
       if (transient && transient.subject === subject) {
-        if (mode === "edit" && transient.mode !== "edit") {
-          setMode(transient, "edit");
-          focusEnd(transient);
-        }
+        if (mode === "edit" && transient.mode !== "edit") beginEdit(transient);
         return;
       }
       if (transient) closeWindow(transient, true, "another note window was opened");
@@ -803,17 +1039,16 @@
       transient = w;
       document.documentElement.appendChild(w.el);
 
-      renderInto(w.text, getHtml(subject));
-      w.lastSaved = serialize(w.text);
+      w.html = getHtml(subject);
+      w.lastSaved = markupToHtml(htmlToMarkup(w.html)); // what an untouched field would give
+      renderView(w);
       w.title.textContent = labelOf(subject);
       w.openedAt = Date.now();
       bringToFront(w);
       placeNear(w, anchor || subject);
       w.el.setAttribute("open", "");
-      setMode(w, mode);
-      updateFormatButtons();
-
-      if (mode === "edit") focusEnd(w);
+      setMode(w, mode === "edit" ? "edit" : "peek");
+      if (mode === "edit") beginEdit(w);
     }
 
     function closeWindow(w, save, reason) {
@@ -893,8 +1128,14 @@
         mi.addEventListener("command", () => {
           const s = mi._ztnSubject;
           if (!s) return;
-          if (hasNote(s)) deleteNote(s);
-          else setTimeout(() => openWindow(s, "edit", s), 80);
+          if (hasNote(s)) {
+            deleteNote(s);
+          } else {
+            // hold the sidebar from now on: it is the closing menu that would let it slide away
+            pendingOpenUntil = Date.now() + 1500;
+            updateHold();
+            setTimeout(() => openWindow(s, "edit", s), 80);
+          }
         });
         menuItems[kind] = mi;
       }
@@ -956,9 +1197,10 @@
       if (ALLOWED_POPUPS.has(popup.id)) bindMenu(popup);
     }
 
-    // Safety net. Whatever happens (a missed mouseleave, a removed indicator, a lost focus, an
-    // exception somewhere) a note window that is only being peeked at must close once the pointer
-    // is gone, and the sidebar must never stay held without a window.
+    // ---- watchdog ----
+    // Whatever happens (a missed mouseleave, a removed indicator, a lost focus, an exception
+    // somewhere) a note window that is only being peeked at must close once the pointer is gone,
+    // and the sidebar must never stay held without a window.
     function reconcile() {
       if (settleAt && Date.now() >= settleAt) {
         settleAt = 0;
@@ -1009,7 +1251,7 @@
     }
 
     async function exportNotes() {
-      // only notes that belong to a tab / folder that exists right now - nothing left over
+      // the notes of every tab / folder that exists right now, in every space
       const notes = {};
       const skipped = [];
       let byAddress = 0;
@@ -1021,7 +1263,7 @@
           t: raw,
           u: (k && store[k] && store[k].u) || Date.now(),
           title,
-          text: rawToHtml(raw).replace(/<br>/g, "\n").replace(/<[^>]*>/g, ""),
+          text: plainText(rawToHtml(raw)),
         };
         if (url) entry.url = url;
         if (!k) {
@@ -1036,14 +1278,14 @@
         }
         notes[k] = entry;
       };
-      for (const tab of gBrowser.tabs) {
+      for (const tab of allTabs()) {
         let url = "";
         try {
           url = tab.linkedBrowser.currentURI.spec;
         } catch (e) {}
         add(tab, tab.label || "", url);
       }
-      for (const f of document.querySelectorAll("zen-folder")) add(f, labelOf(f), "");
+      for (const f of allFolders()) add(f, labelOf(f), "");
 
       const count = Object.keys(notes).length;
       if (skipped.length) console.warn(LOG, "notes that could not be exported", skipped);
@@ -1106,7 +1348,7 @@
       flushStore();
 
       // the session copy of a tab wins over the file, so bring it in line
-      for (const tab of gBrowser.tabs) {
+      for (const tab of allTabs()) {
         const k = keyOf(tab);
         if (!k) {
           try {
@@ -1124,8 +1366,6 @@
       toast("Imported " + count + (count === 1 ? " note" : " notes"));
     }
 
-    // started from the "Notes backup" setting: it is a dropdown whose entries are actions; the
-    // setting is cleared again right away so that it always shows the idle entry
     // Settings dropdowns whose entries are actions: run the action, then put the setting back to the
     // idle entry (the built-in first entry of a dropdown has the value "none"). Done now, after the
     // action, and once more later in case the settings page writes the value again.
@@ -1197,7 +1437,7 @@
       store = {};
 
       // session data of every tab (both keys) and of closed tabs that still carry a note
-      for (const tab of gBrowser.tabs) {
+      for (const tab of allTabs()) {
         try {
           SS.deleteCustomTabValue(tab, KEY);
           SS.deleteCustomTabValue(tab, LEGACY_KEY);
@@ -1212,7 +1452,13 @@
       } catch (e) {}
 
       // files
-      for (const file of [STORE_FILE, STORE_FILE + ".tmp", LEGACY_STORE_FILE, LEGACY_STORE_FILE + ".tmp"]) {
+      for (const file of [
+        STORE_FILE,
+        STORE_FILE + ".tmp",
+        STORE_FILE + ".bak",
+        LEGACY_STORE_FILE,
+        LEGACY_STORE_FILE + ".tmp",
+      ]) {
         try {
           await IOUtils.remove(file, { ignoreAbsent: true });
         } catch (e) {}
@@ -1254,47 +1500,57 @@
       for (const type of ["mousedown", "contextmenu"]) {
         document.addEventListener(type, (e) => (lastPointerTarget = e.target), true);
       }
-      document.addEventListener("selectionchange", updateFormatButtons);
-      window.addEventListener("keydown", onGlobalKeydown, true);
       window.addEventListener("resize", onResize);
 
-      const tabs = gBrowser.tabContainer;
-      tabs.addEventListener("SSTabRestored", (e) => refresh(e.target));
-      tabs.addEventListener("TabClose", (e) => {
-        closeWindowsOf(e.target, true, "the tab was closed");
-        forgetClosedTab(e.target);
-      });
+      // the tab events bubble up to the window, so tabs of every space are covered
+      window.addEventListener("SSTabRestored", (e) => refresh(e.target));
+      window.addEventListener("TabClose", (e) => closeWindowsOf(e.target, true, "the tab was closed"));
       // tabs restored but not loaded yet get their id / session data a little after they are created
-      tabs.addEventListener("TabOpen", (e) => {
+      window.addEventListener("TabOpen", (e) => {
         const tab = e.target;
         setTimeout(() => refresh(tab), 300);
         setTimeout(() => refresh(tab), 2000);
       });
       window.addEventListener("SSWindowStateReady", refreshAll);
 
-      // a tab can become / stop being an Essential at any time
+      // a tab can become / stop being an Essential, get its id or be loaded at any time
       new MutationObserver((records) => {
         for (const r of records) {
-          if (r.target?.localName === "tab") refresh(r.target);
+          if (r.target && r.target.localName === "tab") refresh(r.target);
         }
-      }).observe(tabs, { subtree: true, attributes: true, attributeFilter: ["zen-essential", "id", "pending"] });
+      }).observe(document.documentElement, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["zen-essential", "id", "pending"],
+      });
 
-      // folders are created / restored by Zen after start-up
-      new MutationObserver(() => {
+      // tabs and folders are created / restored by Zen after start-up (in every space)
+      new MutationObserver((records) => {
+        if (records.every((r) => r.target.closest && r.target.closest(".ztn-note-card, #ztn-note-toast"))) return;
         clearTimeout(folderTimer);
         folderTimer = setTimeout(() => {
           refreshAll();
           for (const w of [...windows]) if (!w.subject.isConnected) closeWindow(w, true, "its tab / folder left the page");
         }, 300);
-      }).observe(tabs, { subtree: true, childList: true });
+      }).observe(document.documentElement, { subtree: true, childList: true });
 
       // Zen may clear has-popup-menu when another popup closes: put it back while we hold the sidebar
       const tb = toolbox();
       if (tb) {
         new MutationObserver(() => {
-          if (sidebarHeld && transient && !tb.hasAttribute("has-popup-menu")) tb.setAttribute("has-popup-menu", "true");
+          if (sidebarHeld && holdWanted() && !tb.hasAttribute("has-popup-menu")) tb.setAttribute("has-popup-menu", "true");
         }).observe(tb, { attributes: true, attributeFilter: ["has-popup-menu"] });
       }
+
+      // do not lose the last change when the browser is closed right after it
+      Services.obs.addObserver(
+        {
+          observe() {
+            if (writePending && storeReady && !writeBlocked) writeStore();
+          },
+        },
+        "quit-application-granted"
+      );
 
       loadStore();
       // session data can arrive a little after startup
@@ -1306,7 +1562,6 @@
         refreshAll();
         if (++ticks >= 45) clearInterval(startup);
       }, 2000);
-      setTimeout(pruneStore, 60000);
       setInterval(reconcile, 500);
       setInterval(alignAllFolderIndicators, 400);
     }
@@ -1314,9 +1569,9 @@
     return { init, refreshAll, runBackupAction, runDeleteAction };
   })();
 
-  // ---------------------------------------------------------------------
+  // =====================================================================================
   // Boot
-  // ---------------------------------------------------------------------
+  // =====================================================================================
   function init() {
     Services.prefs.addObserver(ROOT + "indicator", {
       observe() {

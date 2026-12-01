@@ -341,43 +341,58 @@ zen-folder[ztn-note-icon] > .tab-group-label-container > label {
   opacity: 1;
   background: color-mix(in srgb, currentColor 14%, transparent);
 }
-.ztn-note-fmt-btn.active {
-  opacity: 1;
-  background: color-mix(in srgb, var(--ztn-accent) 45%, transparent);
+.ztn-note-fmt-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+  background: transparent;
 }
 .ztn-fmt-bold { font-weight: 800; }
 .ztn-fmt-italic { font-style: italic; }
 .ztn-fmt-underline { text-decoration: underline; }
-.ztn-fmt-strikeThrough { text-decoration: line-through; }
+.ztn-fmt-strike { text-decoration: line-through; }
 
-.ztn-note-text {
+/* the note: shown as formatted text (.ztn-note-view) and edited in a plain text field (.ztn-note-text);
+   a window shows one of them, depending on data-editing */
+.ztn-note-text,
+.ztn-note-view {
+  display: block;
   box-sizing: border-box;
   width: 100%;
   min-height: var(--ztn-card-min);
   max-height: var(--ztn-card-max);
-  overflow-y: auto;
+  margin: 0;
   padding: 6px 8px;
+  overflow-y: auto;
   color: inherit;
-  caret-color: var(--ztn-card-fg, var(--toolbar-color, #f0f0f4));
   font: inherit;
   line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  cursor: text;
-  -moz-user-select: text;
-  user-select: text;
   background: var(--ztn-card-field-bg, color-mix(in srgb, var(--ztn-accent) 12%, transparent));
   border: 1px solid var(--ztn-card-field-border, color-mix(in srgb, var(--ztn-accent) 28%, transparent));
   border-radius: 9px;
   outline: none;
 }
+.ztn-note-text {
+  resize: none;
+  caret-color: var(--ztn-card-fg, var(--toolbar-color, #f0f0f4));
+}
+.ztn-note-view {
+  cursor: text;
+}
+.ztn-note-card[data-editing="true"] .ztn-note-view,
+.ztn-note-card[data-editing="false"] .ztn-note-text {
+  display: none;
+}
 .ztn-note-text:focus {
   border-color: var(--ztn-accent);
 }
-.ztn-note-text:empty::before {
-  content: attr(data-placeholder);
+.ztn-note-text::placeholder,
+.ztn-note-view[data-empty="true"]::before {
   opacity: 0.5;
-  pointer-events: none;
+}
+.ztn-note-view[data-empty="true"]::before {
+  content: attr(data-placeholder);
 }
 .ztn-note-text::selection {
   color: inherit;
